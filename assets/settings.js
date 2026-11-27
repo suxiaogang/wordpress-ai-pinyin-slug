@@ -31,7 +31,8 @@
 					nonce: cfg.nonce,
 					api_base: $('input[name="aips_settings[api_base]"]').val() || '',
 					api_key: $('input[name="aips_settings[api_key]"]').val() || '',
-					model: $('input[name="aips_settings[model]"]').val() || ''
+					model: $('input[name="aips_settings[model]"]').val() || '',
+					thinking_mode: $('select[name="aips_settings[thinking_mode]"]').val() || 'auto'
 				}
 			}).done(function (response) {
 				if (!result) {

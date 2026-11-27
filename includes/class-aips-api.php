@@ -50,15 +50,15 @@ class AIPS_API {
 		);
 
 		$max_tokens = max( 600, min( 1600, $summary_length * 3 + 200 ) );
-
-		$raw = self::request(
-			$settings,
-			$messages,
+		$params     = array_merge(
 			array(
 				'temperature' => 0.3,
 				'max_tokens'  => $max_tokens,
-			)
+			),
+			self::thinking_fields( $settings )
 		);
+
+		$raw = self::request( $settings, $messages, $params );
 
 		if ( is_wp_error( $raw ) ) {
 			return $raw;
@@ -67,11 +67,12 @@ class AIPS_API {
 		return self::parse_generation( $raw, $separator, $slug_length );
 	}
 
-	public static function test( $base, $key, $model ) {
+	public static function test( $base, $key, $model, $thinking_mode = 'auto' ) {
 		$settings = array(
-			'api_base' => $base,
-			'api_key'  => $key,
-			'model'    => $model,
+			'api_base'      => $base,
+			'api_key'       => $key,
+			'model'         => $model,
+			'thinking_mode' => $thinking_mode,
 		);
 
 		$messages = array(
@@ -85,7 +86,8 @@ class AIPS_API {
 			),
 		);
 
-		$raw = self::request( $settings, $messages );
+		$params = self::thinking_fields( $settings );
+		$raw    = self::request( $settings, $messages, $params );
 		if ( is_wp_error( $raw ) ) {
 			return $raw;
 		}
@@ -173,6 +175,49 @@ class AIPS_API {
 		}
 
 		return $base . '/chat/completions';
+	}
+
+	public static function thinking_fields( $settings ) {
+		$mode = isset( $settings['thinking_mode'] ) ? (string) $settings['thinking_mode'] : 'auto';
+
+		switch ( $mode ) {
+			case 'omit':
+				return array();
+			case 'reasoning_effort':
+				return array( 'reasoning_effort' => 'none' );
+			case 'disabled':
+				return array( 'thinking' => array( 'type' => 'disabled' ) );
+			case 'enable_thinking':
+				return array( 'enable_thinking' => false );
+			case 'chat_template_kwargs':
+				return array( 'chat_template_kwargs' => array( 'enable_thinking' => false ) );
+			case 'reasoning':
+				return array( 'reasoning' => array( 'effort' => 'none' ) );
+			case 'auto':
+			default:
+				return self::auto_thinking_fields( $settings );
+		}
+	}
+
+	private static function auto_thinking_fields( $settings ) {
+		$model = isset( $settings['model'] ) ? strtolower( (string) $settings['model'] ) : '';
+		$base  = isset( $settings['api_base'] ) ? (string) $settings['api_base'] : '';
+		$host  = parse_url( $base, PHP_URL_HOST );
+		$host  = is_string( $host ) ? strtolower( $host ) : '';
+
+		if ( false !== strpos( $host, 'openrouter.ai' ) ) {
+			return array( 'reasoning' => array( 'effort' => 'none' ) );
+		}
+
+		$is_qwen = false !== strpos( $model, 'qwen' ) || 0 === strpos( $model, 'qwq' ) ||
+			false !== strpos( $host, 'dashscope' ) || false !== strpos( $host, 'aliyun' ) ||
+			false !== strpos( $host, 'siliconflow' );
+
+		if ( $is_qwen ) {
+			return array( 'enable_thinking' => false );
+		}
+
+		return array( 'reasoning_effort' => 'none' );
 	}
 
 	private static function request( $settings, $messages, $params = array() ) {
@@ -270,7 +315,39 @@ class AIPS_API {
 		}
 
 		if ( ! is_string( $content ) || '' === trim( $content ) ) {
-			return new WP_Error( 'aips_empty', 'API 返回了空内容，请检查模型是否可用。' );
+			$finish_reason = '';
+			if ( isset( $data['choices'][0]['finish_reason'] ) && is_string( $data['choices'][0]['finish_reason'] ) ) {
+				$finish_reason = $data['choices'][0]['finish_reason'];
+			}
+
+			$reasoning_tokens = 0;
+			if ( isset( $data['usage']['completion_tokens_details']['reasoning_tokens'] ) ) {
+				$reasoning_tokens = (int) $data['usage']['completion_tokens_details']['reasoning_tokens'];
+			} elseif ( isset( $data['usage']['reasoning_tokens'] ) ) {
+				$reasoning_tokens = (int) $data['usage']['reasoning_tokens'];
+			}
+
+			$message = 'API 返回了空内容';
+			if ( 'length' === $finish_reason ) {
+				$message .= '：输出 token 已达上限，正文未生成（推理模型可能把预算用在思考上）。请在设置中改用「reasoning_effort: none」或对应服务商的关闭参数，或换用非推理模型。';
+			} elseif ( 'content_filter' === $finish_reason ) {
+				$message .= '：内容被上游安全策略过滤。';
+			} else {
+				$message .= '，请检查模型是否可用，或尝试关闭思考模式。';
+			}
+
+			$details = array();
+			if ( '' !== $finish_reason ) {
+				$details[] = 'finish_reason=' . $finish_reason;
+			}
+			if ( $reasoning_tokens > 0 ) {
+				$details[] = 'reasoning_tokens=' . $reasoning_tokens;
+			}
+			if ( $details ) {
+				$message .= '（' . implode( '，', $details ) . '）';
+			}
+
+			return new WP_Error( 'aips_empty', $message );
 		}
 
 		return $content;

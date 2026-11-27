@@ -12,6 +12,7 @@ class AIPS_Settings {
 	const OPTION = 'aips_settings';
 	const GROUP  = 'aips_settings_group';
 	const PAGE   = 'aips-settings';
+	const THINKING_MODES = array( 'auto', 'reasoning_effort', 'disabled', 'enable_thinking', 'chat_template_kwargs', 'reasoning', 'omit' );
 
 	public static function init() {
 		add_action( 'admin_menu', array( __CLASS__, 'add_menu' ) );
@@ -26,6 +27,7 @@ class AIPS_Settings {
 			'api_base'       => 'https://api.deepseek.com',
 			'api_key'        => '',
 			'model'          => 'deepseek-flash',
+			'thinking_mode'  => 'auto',
 			'summary_length' => 120,
 			'slug_length'    => 60,
 			'separator'      => '-',
@@ -53,6 +55,7 @@ class AIPS_Settings {
 		$settings['api_base']       = untrailingslashit( trim( (string) $settings['api_base'] ) );
 		$settings['api_key']        = trim( (string) $settings['api_key'] );
 		$settings['model']          = trim( (string) $settings['model'] );
+		$settings['thinking_mode']  = in_array( $settings['thinking_mode'], self::THINKING_MODES, true ) ? $settings['thinking_mode'] : 'auto';
 		$settings['summary_length'] = max( 40, min( 300, (int) $settings['summary_length'] ) );
 		$settings['slug_length']    = max( 20, min( 120, (int) $settings['slug_length'] ) );
 		$settings['separator']      = in_array( $settings['separator'], array( '-', '_' ), true ) ? $settings['separator'] : '-';
@@ -118,6 +121,15 @@ class AIPS_Settings {
 			self::PAGE,
 			'aips_api',
 			array( 'label_for' => 'aips_model' )
+		);
+
+		add_settings_field(
+			'aips_thinking_mode',
+			'思考模式',
+			array( __CLASS__, 'field_thinking_mode' ),
+			self::PAGE,
+			'aips_api',
+			array( 'label_for' => 'aips_thinking_mode' )
 		);
 
 		add_settings_section(
@@ -203,11 +215,31 @@ class AIPS_Settings {
 			esc_attr( $settings['model'] )
 		);
 		echo '<datalist id="aips-model-options">';
-		foreach ( array( 'gpt-4o-mini', 'gpt-4.1-mini', 'deepseek-chat', 'qwen-plus', 'glm-4-flash' ) as $model ) {
+		foreach ( array( 'deepseek-flash', 'deepseek-v4-pro', 'gpt-4o-mini', 'gpt-4.1-mini', 'qwen-plus', 'glm-4-flash' ) as $model ) {
 			echo '<option value="' . esc_attr( $model ) . '"></option>';
 		}
 		echo '</datalist>';
-		echo '<p class="description">填写服务商提供的模型名称，例如 <code>gpt-4o-mini</code>、<code>deepseek-chat</code>。</p>';
+		echo '<p class="description">填写服务商提供的模型名称，例如 <code>deepseek-flash</code>、<code>gpt-4o-mini</code>。</p>';
+	}
+
+	public static function field_thinking_mode() {
+		$settings = self::get();
+		$options  = array(
+			'auto'                 => '自动（推荐，按服务商映射）',
+			'reasoning_effort'     => 'reasoning_effort: none（通用）',
+			'disabled'             => 'thinking.type: disabled（DeepSeek/GLM 旧版/Kimi/MiniMax）',
+			'enable_thinking'      => 'enable_thinking: false（Qwen/DashScope/SiliconFlow）',
+			'chat_template_kwargs' => 'chat_template_kwargs.enable_thinking: false（vLLM/SGLang）',
+			'reasoning'            => 'reasoning.effort: none（OpenRouter）',
+			'omit'                 => '不发送思考参数',
+		);
+
+		echo '<select id="aips_thinking_mode" name="' . esc_attr( self::OPTION ) . '[thinking_mode]">';
+		foreach ( $options as $value => $label ) {
+			echo '<option value="' . esc_attr( $value ) . '" ' . selected( $settings['thinking_mode'], $value, false ) . '>' . esc_html( $label ) . '</option>';
+		}
+		echo '</select>';
+		echo '<p class="description">自动模式默认发送 <code>reasoning_effort=none</code>；Qwen 系自动改用 <code>enable_thinking=false</code>；OpenRouter 自动改用 <code>reasoning.effort=none</code>。强制思考模型（如 GLM-5.3、MiniMax-M3.1-Flash、Kimi K3、Gemini 3）无法关闭，请换用非思考模型。若网关报参数不支持，请改选对应的手动模式。</p>';
 	}
 
 	public static function field_summary_length() {
@@ -269,6 +301,10 @@ class AIPS_Settings {
 		$model = isset( $input['model'] ) && is_string( $input['model'] ) ? sanitize_text_field( trim( $input['model'] ) ) : '';
 		if ( '' !== $model ) {
 			$out['model'] = $model;
+		}
+
+		if ( isset( $input['thinking_mode'] ) && is_string( $input['thinking_mode'] ) ) {
+			$out['thinking_mode'] = in_array( $input['thinking_mode'], self::THINKING_MODES, true ) ? $input['thinking_mode'] : 'auto';
 		}
 
 		if ( isset( $input['summary_length'] ) ) {
@@ -338,6 +374,11 @@ class AIPS_Settings {
 			$model = $saved['model'];
 		}
 
+		$thinking_mode = isset( $_POST['thinking_mode'] ) && is_string( $_POST['thinking_mode'] ) ? sanitize_key( wp_unslash( $_POST['thinking_mode'] ) ) : '';
+		if ( ! in_array( $thinking_mode, self::THINKING_MODES, true ) ) {
+			$thinking_mode = $saved['thinking_mode'];
+		}
+
 		$url    = esc_url_raw( $base );
 		$host   = wp_parse_url( $url, PHP_URL_HOST );
 		$scheme = wp_parse_url( $url, PHP_URL_SCHEME );
@@ -347,7 +388,7 @@ class AIPS_Settings {
 		}
 
 		$start  = microtime( true );
-		$result = AIPS_API::test( $url, $key, $model );
+		$result = AIPS_API::test( $url, $key, $model, $thinking_mode );
 
 		if ( is_wp_error( $result ) ) {
 			wp_send_json_error( array( 'message' => $result->get_error_message() ), 502 );
